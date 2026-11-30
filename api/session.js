@@ -1,6 +1,6 @@
 // Sign-in, first-time setup and sign-out.
 import crypto from 'node:crypto';
-import { json, fail, getSettings, saveSettings, hashPin, checkPin, makeSession, clearSession, getRole, publicSettings, sql } from './_lib.js';
+import { json, fail, getSettings, saveSettings, hashPin, checkPin, makeSession, clearSession, getRole, getUser, publicSettings, sql } from './_lib.js';
 
 const features = () => ({
   db: !!sql,
@@ -14,10 +14,11 @@ export async function GET(request) {
   if (!sql) return json({ needsSetup: false, role: null, features: features(), error: 'NO_DB' });
   try {
     const s = await getSettings();
-    const role = await getRole(request, s);
+    const me = await getUser(request, s);
+    const role = me?.role || null;
     const loginMode = (s.users || []).length ? 'password' : s.pinsEnabled ? 'pin' : 'open';
     const accounts = role === 'owner' ? (s.users || []).map(({ id, username, email, role }) => ({ id, username, email, role })) : undefined;
-    return json({ needsSetup: false, role, loginMode, accounts, settings: role ? publicSettings(s) : { restaurant: s.restaurant || '', pinsEnabled: true }, features: features() });
+    return json({ needsSetup: false, role, me: me?.name || '', loginMode, accounts, settings: role ? publicSettings(s) : { restaurant: s.restaurant || '', pinsEnabled: true }, features: features() });
   } catch (e) {
     console.error(e);
     return fail('Could not reach the database.', 503);
@@ -54,11 +55,11 @@ export async function POST(request) {
     if (body.action === 'login') {
       const now = Date.now();
       if ((s.fails || 0) >= 8 && now - (s.failAt || 0) < 15 * 60 * 1000) return fail('Too many wrong PINs. Wait 15 minutes and try again.', 429);
-      let role = null;
+      let role = null, uid = '';
       if (body.username !== undefined) {
         const who = String(body.username || '').trim().toLowerCase();
-        const u = (s.users || []).find((x) => x.username.toLowerCase() === who || (x.email || '').toLowerCase() === who);
-        if (u && checkPin(String(body.password || ''), u.hash)) role = u.role;
+        const u = (s.users || []).find((x) => x.username.toLowerCase() === who || (x.email && x.email.toLowerCase() === who));
+        if (u && checkPin(String(body.password || ''), u.hash)) { role = u.role; uid = u.id; }
       } else if (!(s.users || []).length) {
         const pin = String(body.pin || '');
         role = checkPin(pin, s.ownerHash) ? 'owner' : checkPin(pin, s.managerHash) ? 'manager' : null;
@@ -70,7 +71,7 @@ export async function POST(request) {
         return fail(body.username !== undefined ? 'That name or password is not right.' : 'That PIN is not right.', 401);
       }
       if (s.fails) await saveSettings({ ...s, fails: 0, failAt: 0 });
-      return json({ ok: true, role }, 200, { 'set-cookie': makeSession(role, s.secret) });
+      return json({ ok: true, role }, 200, { 'set-cookie': makeSession(role, s.secret, uid) });
     }
 
     if (body.action === 'account') {
@@ -95,7 +96,8 @@ export async function POST(request) {
       else users.push({ id: 'u_' + crypto.randomBytes(6).toString('hex'), username, email, role: roleNew, hash: hashPin(password) });
       if (!users.some((u) => u.role === 'owner')) return fail('Keep at least one owner login.');
       await saveSettings({ ...s, users });
-      return json({ ok: true }, 200, { 'set-cookie': makeSession('owner', s.secret) });
+      const me = await getUser(request, s);
+      return json({ ok: true }, 200, { 'set-cookie': makeSession('owner', s.secret, me?.uid || '') });
     }
 
     if (body.action === 'logout') return json({ ok: true }, 200, { 'set-cookie': clearSession() });

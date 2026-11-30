@@ -31,7 +31,7 @@ export function toBaseUnit(oldUnit, l) {
 
 
 // Saves one checked invoice: suppliers, products, price history and alerts. Returns a Response.
-export async function saveInvoice(b, { role, settings, origin }) {
+export async function saveInvoice(b, { role, user, settings, origin }) {
   const date = String(b.date || '');
   if (!ISO.test(date)) return fail('Add the invoice date.');
   let lines = (Array.isArray(b.lines) ? b.lines : [])
@@ -111,7 +111,7 @@ export async function saveInvoice(b, { role, settings, origin }) {
     pointQueries.push(sql`insert into price_points (product_id, invoice_id, date, price, qty, promo) values (${p.id}, ${invoiceId}, ${date}, ${l.price}, ${l.qty}, ${l.promo})`);
   }
   const total = round2(invLines.reduce((a, l) => a + l.qty * l.price, 0));
-  queries.push(sql`insert into invoices (id, supplier_id, number, date, lines, total, printed_total, photos, source, created_by, source_file) values (${invoiceId}, ${supplierId}, ${number}, ${date}, ${JSON.stringify(invLines)}::jsonb, ${total}, ${Number(b.printedTotal) || null}, ${JSON.stringify(photos)}::jsonb, ${['ai','pricelist'].includes(b.source) ? b.source : 'manual'}, ${role}, ${b.sourceFile ? String(b.sourceFile).slice(0, 300) : null})`);
+  queries.push(sql`insert into invoices (id, supplier_id, number, date, lines, total, printed_total, photos, source, created_by, source_file) values (${invoiceId}, ${supplierId}, ${number}, ${date}, ${JSON.stringify(invLines)}::jsonb, ${total}, ${Number(b.printedTotal) || null}, ${JSON.stringify(photos)}::jsonb, ${['ai','pricelist'].includes(b.source) ? b.source : 'manual'}, ${user?.name || b.addedBy || role}, ${b.sourceFile ? String(b.sourceFile).slice(0, 300) : null})`);
   queries.push(...pointQueries);
   for (const a of alerts) queries.push(sql`insert into alerts (id, product_id, supplier_id, invoice_id, product_name, unit, from_price, to_price, diff, pct, qty, invoice_number, date) values (${a.id}, ${a.productId}, ${supplierId}, ${invoiceId}, ${a.productName}, ${a.unit}, ${a.from}, ${a.to}, ${a.diff}, ${a.pct}, ${a.qty}, ${number}, ${date})`);
   await sql.transaction(queries);

@@ -37,16 +37,25 @@ export async function ensureSchema() {
 export const RESTAURANT = 'Geisha Restaurant';
 // Settings are created automatically. PIN sign-in stays off until the owner turns it on in Settings.
 // First login, requested by the owner. Only a salted scrypt hash of the password is stored.
-const SEED_USERS = [{ id: 'u_simone', username: 'Simone', email: 'simo8490@hotmail.it', role: 'owner', hash: 'aa7eed0f0d8714df9c8c8f0238010d75:4e47ac4893cfe31ce7a64105a9780d2ea95784ed661ea33a85833f67c060b7b8' }];
+const SEED_USERS = [{ id: 'u_simone', username: 'Simone', email: 'simo8490@hotmail.it', role: 'owner', hash: 'aa7eed0f0d8714df9c8c8f0238010d75:4e47ac4893cfe31ce7a64105a9780d2ea95784ed661ea33a85833f67c060b7b8' },
+  { id: 'u_zetas', username: 'Zetas', email: '', role: 'manager', hash: '05e534fdf18ebf98ba7e31c566c55049:7517d64fc1bb9f1683e4350adb04d99f47d75e789ea3bf1a2604b24adc439b98' }];
 export async function getSettings() {
   await ensureSchema();
   const rows = await sql`select data from settings where id = 1`;
-  if (rows[0]?.data && !rows[0].data.usersSeeded) {
-    const users = [...(rows[0].data.users || [])];
-    for (const u of SEED_USERS) if (!users.some((x) => x.id === u.id)) users.push(u);
-    const next = { ...rows[0].data, users, usersSeeded: true, secret: crypto.randomBytes(32).toString('hex') };
-    await saveSettings(next);
-    return next;
+  // Adds each requested login once. If the owner later removes one in Settings, it is not added back.
+  const d0 = rows[0]?.data;
+  if (d0) {
+    const seeded = new Set(d0.seededUsers || (d0.usersSeeded ? ['u_simone'] : []));
+    const todo = SEED_USERS.filter((u) => !seeded.has(u.id));
+    if (todo.length) {
+      const users = [...(d0.users || [])];
+      const hadUsers = users.length > 0;
+      for (const u of todo) if (!users.some((x) => x.id === u.id || x.username.toLowerCase() === u.username.toLowerCase())) users.push(u);
+      const next = { ...d0, users, usersSeeded: true, seededUsers: [...seeded, ...todo.map((u) => u.id)] };
+      if (!hadUsers) next.secret = crypto.randomBytes(32).toString('hex'); // turning sign-in on signs everyone out
+      await saveSettings(next);
+      return next;
+    }
   }
   if (rows[0]?.data) return rows[0].data;
   const data = { restaurant: RESTAURANT, currency: '£', threshold: 0, alertEmail: '', pinsEnabled: false, secret: crypto.randomBytes(32).toString('hex') };
@@ -71,28 +80,36 @@ export function checkPin(pin, stored) {
 }
 
 const COOKIE = 'ip_session';
-export function makeSession(role, secret) {
+export function makeSession(role, secret, uid = '') {
   const exp = Date.now() + 1000 * 60 * 60 * 24 * 90; // 90 days
-  const body = `${role}.${exp}`;
+  const body = uid ? `${role}.${exp}.${uid}` : `${role}.${exp}`;
   const sig = crypto.createHmac('sha256', secret).update(body).digest('hex');
   return `${COOKIE}=${body}.${sig}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${60 * 60 * 24 * 90}`;
 }
 export const clearSession = () => `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
 
-export async function getRole(request, settings) {
+// Who is signed in: role plus, for name-and-password logins, which person.
+export async function getUser(request, settings) {
   settings = settings || (await getSettings());
-  if (!settings?.pinsEnabled && !(settings?.users || []).length) return 'owner';
+  if (!settings?.pinsEnabled && !(settings?.users || []).length) return { role: 'owner', uid: '', name: '' };
   if (!settings?.secret) return null;
   const raw = (request.headers.get('cookie') || '').split(/;\s*/).find((c) => c.startsWith(COOKIE + '='));
   if (!raw) return null;
-  const [role, exp, sig] = raw.slice(COOKIE.length + 1).split('.');
-  if (!role || !exp || !sig) return null;
-  const good = crypto.createHmac('sha256', settings.secret).update(`${role}.${exp}`).digest('hex');
+  const parts = raw.slice(COOKIE.length + 1).split('.');
+  if (parts.length < 3) return null;
+  const sig = parts.pop(), body = parts.join('.');
+  const [role, exp, uid = ''] = parts;
+  const good = crypto.createHmac('sha256', settings.secret).update(body).digest('hex');
   if (good.length !== sig.length || !crypto.timingSafeEqual(Buffer.from(good), Buffer.from(sig))) return null;
   if (Number(exp) < Date.now()) return null;
   if (role !== 'owner' && role !== 'manager') return null;
-  // A changed PIN rotates the secret, which signs everyone out.
-  return role;
+  const u = uid ? (settings.users || []).find((x) => x.id === uid) : null;
+  if (uid && !u) return null; // that login was removed
+  return { role: u ? u.role : role, uid, name: u ? u.username : '' };
+}
+export async function getRole(request, settings) {
+  const u = await getUser(request, settings);
+  return u ? u.role : null;
 }
 
 // Wraps a route: database check, login check, error handling.
@@ -102,10 +119,11 @@ export function route(handler, { needs = 'any' } = {}) {
       const settings = await getSettings();
       if (needs !== 'none') {
         if (!settings) return fail('Setup is not finished.', 409, { code: 'SETUP' });
-        const role = await getRole(request, settings);
+        const user = await getUser(request, settings);
+        const role = user?.role;
         if (!role) return fail('Please sign in.', 401, { code: 'AUTH' });
         if (needs === 'owner' && role !== 'owner') return fail('Only the owner can do this.', 403);
-        return await handler(request, { role, settings });
+        return await handler(request, { role, user, settings });
       }
       return await handler(request, { role: null, settings });
     } catch (e) {

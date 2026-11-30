@@ -116,7 +116,7 @@ async function sync(settings, origin, budgetMs = 45000) {
       const draft = toDraft(r, sups);
       const why = problem(r, draft);
       if (why) { await setRow('check', why, { draft, photo: blob.url }); done.push({ name: f.name, status: 'check' }); continue; }
-      const saved = await saveInvoice({ ...draft, photos: [blob.url], source: 'ai', historic, sourceFile: `drive:${f.id}` }, { role: 'owner', settings, origin });
+      const saved = await saveInvoice({ ...draft, photos: [blob.url], source: 'ai', historic, sourceFile: `drive:${f.id}`, addedBy: 'Google Drive' }, { role: 'owner', settings, origin });
       const sj = await saved.json();
       if (saved.ok) { await setRow('saved', `${sj.supplier} · ${draft.date} · £${Number(sj.total).toFixed(2)}${sj.ups ? ` · ${sj.ups} price rise${sj.ups > 1 ? 's' : ''}` : ''}`, { invoiceId: sj.id, photo: blob.url }); done.push({ name: f.name, status: 'saved' }); }
       else if (sj.code === 'DUP') { await setRow('duplicate', sj.error, { photo: blob.url }); done.push({ name: f.name, status: 'duplicate' }); }
